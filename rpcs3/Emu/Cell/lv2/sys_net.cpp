@@ -285,11 +285,7 @@ std::function<void(void*)> lv2_socket::load(utils::serial& ar)
 
 	shared_ptr<lv2_socket> sock_lv2;
 
-	if (vsh_type7)
-	{
-		sock_lv2 = make_shared<lv2_socket_raw>(family, SYS_NET_SOCK_RAW, protocol);
-	}
-	else switch (type)
+	switch (type)
 	{
 	case SYS_NET_SOCK_STREAM:
 	case SYS_NET_SOCK_DGRAM:
@@ -1223,7 +1219,11 @@ error_code sys_net_bnet_socket(ppu_thread& ppu, lv2_socket_family family, lv2_so
 
 	shared_ptr<lv2_socket> sock_lv2;
 
-	switch (type)
+	if (vsh_type7)
+	{
+		sock_lv2 = make_shared<lv2_socket_raw>(family, SYS_NET_SOCK_RAW, protocol);
+	}
+	else switch (type)
 	{
 	case SYS_NET_SOCK_STREAM:
 	case SYS_NET_SOCK_DGRAM:
