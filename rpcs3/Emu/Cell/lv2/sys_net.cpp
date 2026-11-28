@@ -285,7 +285,11 @@ std::function<void(void*)> lv2_socket::load(utils::serial& ar)
 
 	shared_ptr<lv2_socket> sock_lv2;
 
-	switch (type)
+	if (vsh_type7)
+	{
+		sock_lv2 = make_shared<lv2_socket_raw>(family, SYS_NET_SOCK_RAW, protocol);
+	}
+	else switch (type)
 	{
 	case SYS_NET_SOCK_STREAM:
 	case SYS_NET_SOCK_DGRAM:
@@ -1208,7 +1212,10 @@ error_code sys_net_bnet_socket(ppu_thread& ppu, lv2_socket_family family, lv2_so
 		sys_net.error("sys_net_bnet_socket(): unknown family (%d)", family);
 	}
 
-	if (type != SYS_NET_SOCK_STREAM && type != SYS_NET_SOCK_DGRAM && type != SYS_NET_SOCK_RAW && type != SYS_NET_SOCK_DGRAM_P2P && type != SYS_NET_SOCK_STREAM_P2P)
+	// VSH: the XMB's DHCP client opens an AF_INET socket of type 7 (not a type RPCS3 knows). Give it an inert stub socket (no host traffic)
+	const bool vsh_type7 = Emu.IsVsh() && static_cast<s32>(type) == 7;
+
+	if (!vsh_type7 && type != SYS_NET_SOCK_STREAM && type != SYS_NET_SOCK_DGRAM && type != SYS_NET_SOCK_RAW && type != SYS_NET_SOCK_DGRAM_P2P && type != SYS_NET_SOCK_STREAM_P2P)
 	{
 		sys_net.error("sys_net_bnet_socket(): unsupported type (%d)", type);
 		return -SYS_NET_EPROTONOSUPPORT;
