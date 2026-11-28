@@ -1143,12 +1143,26 @@ error_code sys_net_bnet_setsockopt(ppu_thread& ppu, s32 s, s32 level, s32 optnam
 		break;
 	}
 
-	if (optlen < sizeof(s32))
+	// VSH: the XMB's DHCP client sets IP_MULTICAST_TTL with a one-byte (BSD u_char) value. Widen it to an int (VSH only).
+	const bool vsh_pad_byte = Emu.IsVsh() && optlen == 1 && level == SYS_NET_IPPROTO_IP && optval &&
+		(optname == static_cast<s32>(SYS_NET_IP_TTL) || optname == static_cast<s32>(SYS_NET_IP_TOS) ||
+		 optname == static_cast<s32>(SYS_NET_IP_MULTICAST_TTL) || optname == static_cast<s32>(SYS_NET_IP_MULTICAST_LOOP));
+
+	if (optlen < sizeof(s32) && !vsh_pad_byte)
 	{
 		return -SYS_NET_EINVAL;
 	}
 
-	std::vector<u8> optval_copy(vm::_ptr<u8>(optval.addr()), vm::_ptr<u8>(optval.addr() + optlen));
+	std::vector<u8> optval_copy;
+
+	if (vsh_pad_byte)
+	{
+		optval_copy = {0, 0, 0, *static_cast<const u8*>(optval.get_ptr())};
+	}
+	else
+	{
+		optval_copy.assign(vm::_ptr<u8>(optval.addr()), vm::_ptr<u8>(optval.addr() + optlen));
+	}
 
 	const auto sock = idm::check<lv2_socket>(s, [&, notify = lv2_obj::notify_all_t()](lv2_socket& sock) -> s32
 		{
