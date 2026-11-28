@@ -8,6 +8,7 @@
 #include "Utilities/Thread.h"
 
 #include "sys_sync.h"
+#include "sys_event.h"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -1926,6 +1927,36 @@ static std::string net_vsh_ifr_name(u32 ifr_addr)
 	return name;
 }
 
+// VSH netctl event queue (sys_net_infoctl cmd 55 registers {u64 queue_id, u64 data1}, cmd 56 resets it).
+// The XMB's SceNetCtl thread waits on that queue for events {data1 = registered value (0x20), data2 = event type, data3 = value};
+// type 4 = link state change, data3 = link mode bitmask (1/2: 10M, 4/8: 100M, 0x10/0x20: 1000M, half/full).
+static std::mutex g_vsh_netctl_mutex;
+static u32 g_vsh_netctl_queue = 0;
+static u64 g_vsh_netctl_data1 = 0;
+
+static void net_vsh_post_link_event()
+{
+	u32 queue_id = 0;
+	u64 data1 = 0;
+
+	{
+		std::lock_guard lock(g_vsh_netctl_mutex);
+		queue_id = g_vsh_netctl_queue;
+		data1 = g_vsh_netctl_data1;
+	}
+
+	if (!queue_id)
+	{
+		return;
+	}
+
+	if (const auto queue = idm::get_unlocked<lv2_obj, lv2_event_queue>(queue_id))
+	{
+		queue->send(0, data1, 4, 0x20);
+		sys_net.warning("VSH network: posted link-up event to queue 0x%x (data1=0x%x)", queue_id, data1);
+	}
+}
+
 // Returns true if the ioctl was handled
 static bool net_vsh_ioctl(u32 cmd, u32 ifr_addr)
 {
@@ -1967,7 +1998,15 @@ static bool net_vsh_ioctl(u32 cmd, u32 ifr_addr)
 	}
 	case 0x80206910: // SIOCSIFFLAGS
 	{
+		const u16 old_flags = it->second;
 		it->second = static_cast<u16>(static_cast<u16>(vm::_ref<u16>(ifr_addr + 0x10)) & ~VSH_IFF_RUNNING);
+
+		// Interface brought up: the link comes up shortly after
+		if (!is_lo && !(old_flags & VSH_IFF_UP) && (it->second & VSH_IFF_UP))
+		{
+			net_vsh_post_link_event();
+		}
+
 		return true;
 	}
 	case 0xc020698c: // get hardware address: sockaddr_dl-like, family AF_LINK(0x12) at +0x11, MAC at +0x12
@@ -2118,6 +2157,28 @@ error_code sys_net_infoctl(ppu_thread& ppu, s32 cmd, vm::ptr<void> arg)
 		if (!sock)
 		{
 			return -SYS_NET_EBADF;
+		}
+
+		break;
+	}
+	case 55:
+	{
+		if (Emu.IsVsh() && arg)
+		{
+			std::lock_guard lock(g_vsh_netctl_mutex);
+			g_vsh_netctl_queue = static_cast<u32>(static_cast<u64>(vm::_ref<u64>(arg.addr())));
+			g_vsh_netctl_data1 = vm::_ref<u64>(arg.addr() + 8);
+		}
+
+		break;
+	}
+	case 56:
+	{
+		if (Emu.IsVsh())
+		{
+			std::lock_guard lock(g_vsh_netctl_mutex);
+			g_vsh_netctl_queue = 0;
+			g_vsh_netctl_data1 = 0;
 		}
 
 		break;
