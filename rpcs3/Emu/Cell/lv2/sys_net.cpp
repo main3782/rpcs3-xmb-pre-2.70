@@ -1978,6 +1978,141 @@ static void net_vsh_post_link_event()
 	}
 }
 
+static std::mutex g_vsh_if_mutex;
+static std::map<std::string, u16> g_vsh_if_flags;
+
+// Current flags of a VSH virtual interface (as SIOCGIFFLAGS reports them)
+static u16 net_vsh_get_if_flags(const std::string& name)
+{
+	std::lock_guard lock(g_vsh_if_mutex);
+
+	u16 flags = name.starts_with("lo") ? u16{0x8008} : u16{0x8802};
+
+	if (const auto it = g_vsh_if_flags.find(name); it != g_vsh_if_flags.end())
+	{
+		flags = it->second;
+	}
+
+	if (flags & 0x1)
+	{
+		flags |= 0x40;
+	}
+
+	return flags;
+}
+
+// sysctl(CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0): one if_msghdr (type 0xf, version 3) + sockaddr_dl per interface.
+// Layout as parsed by the XMB's getifaddrs/if_nametoindex: header 0x98 bytes {u16 msglen, u8 version, u8 type, s32 addrs(RTA_IFP=0x10),
+// s32 flags, u16 index, if_data[0x88]}, followed by the sockaddr_dl {u8 len, u8 family(0x12), u16 index, u8 type, u8 nlen, u8 alen, u8 slen, name, lladdr}.
+static std::vector<u8> net_vsh_build_iflist()
+{
+	struct if_desc
+	{
+		const char* name;
+		u16 index;
+		u8 type;
+		u8 hdrlen;
+		bool has_mac;
+		u32 mtu;
+	};
+
+	const if_desc descs[] = {{"lo0", 1, 24, 4, false, 16384}, {"eth0", 2, 6, 14, true, 1500}};
+	const auto& mac = g_fxo->get<named_thread<np::np_handler>>().get_ether_addr();
+
+	std::vector<u8> out;
+
+	for (const if_desc& d : descs)
+	{
+		const u32 nlen = static_cast<u32>(std::strlen(d.name));
+		const u32 alen = d.has_mac ? 6 : 0;
+		const u32 sdl_len = 8 + nlen + alen;
+		const u32 msglen = 0x98 + ((sdl_len + 3) & ~3u);
+
+		const usz base = out.size();
+		out.resize(base + msglen, 0);
+		u8* m = out.data() + base;
+
+		const auto put16 = [](u8* p, u32 v) { p[0] = static_cast<u8>(v >> 8); p[1] = static_cast<u8>(v); };
+		const auto put32 = [](u8* p, u32 v) { p[0] = static_cast<u8>(v >> 24); p[1] = static_cast<u8>(v >> 16); p[2] = static_cast<u8>(v >> 8); p[3] = static_cast<u8>(v); };
+
+		put16(m + 0, msglen);
+		m[2] = 3;
+		m[3] = 0xf;
+		put32(m + 4, 0x10);
+		put32(m + 8, net_vsh_get_if_flags(d.name));
+		put16(m + 0xc, d.index);
+
+		m[0x10] = d.type; // ifi_type
+		m[0x12] = static_cast<u8>(alen); // ifi_addrlen
+		m[0x13] = d.hdrlen; // ifi_hdrlen
+		put32(m + 0x18, d.mtu); // ifi_mtu
+
+		u8* sdl = m + 0x98;
+		sdl[0] = static_cast<u8>(sdl_len);
+		sdl[1] = 0x12;
+		put16(sdl + 2, d.index);
+		sdl[4] = d.type;
+		sdl[5] = static_cast<u8>(nlen);
+		sdl[6] = static_cast<u8>(alen);
+		std::memcpy(sdl + 8, d.name, nlen);
+
+		if (alen)
+		{
+			std::memcpy(sdl + 8 + nlen, mac.data(), 6);
+		}
+	}
+
+	return out;
+}
+
+// Returns true if the sysctl was handled
+static bool net_vsh_sysctl(u32 name_addr, u32 namelen, u32 oldp, u32 oldlenp_addr, bool& enomem)
+{
+	if (!Emu.IsVsh() || namelen < 5 || !name_addr || !oldlenp_addr ||
+		!vm::check_addr(name_addr, vm::page_readable, namelen * 4) || !vm::check_addr(oldlenp_addr, vm::page_readable | vm::page_writable, 4))
+	{
+		return false;
+	}
+
+	const auto mib = [&](u32 i) { return static_cast<u32>(vm::_ref<u32>(name_addr + i * 4)); };
+
+	if (mib(0) != 4 || mib(1) != 17) // CTL_NET, PF_ROUTE
+	{
+		return false;
+	}
+
+	std::vector<u8> data;
+
+	switch (mib(4))
+	{
+	case 3: data = net_vsh_build_iflist(); break; // NET_RT_IFLIST
+	case 1: break; // NET_RT_DUMP: empty routing table
+	default: return false;
+	}
+
+	const u32 avail = static_cast<u32>(vm::_ref<u32>(oldlenp_addr));
+	const u32 len = static_cast<u32>(data.size());
+
+	if (oldp)
+	{
+		const u32 n = std::min(avail, len);
+
+		if (n && !vm::check_addr(oldp, vm::page_writable, n))
+		{
+			return false;
+		}
+
+		if (n)
+		{
+			std::memcpy(vm::base(oldp), data.data(), n);
+		}
+	}
+
+	vm::write32(oldlenp_addr, len);
+	enomem = oldp && avail < len;
+	return true;
+}
+
 // Returns true if the ioctl was handled
 static bool net_vsh_ioctl(u32 cmd, u32 ifr_addr)
 {
@@ -1988,8 +2123,8 @@ static bool net_vsh_ioctl(u32 cmd, u32 ifr_addr)
 		return false;
 	}
 
-	static std::mutex if_mutex;
-	static std::map<std::string, u16> if_flags;
+	auto& if_mutex = g_vsh_if_mutex;
+	auto& if_flags = g_vsh_if_flags;
 
 	const std::string name = net_vsh_ifr_name(ifr_addr);
 	const bool is_lo = name.starts_with("lo");
@@ -2262,6 +2397,17 @@ error_code sys_net_bnet_sysctl(ppu_thread& ppu, u32 arg1, u32 arg2, u32 arg3, vm
 	ppu.state += cpu_flag::wait;
 
 	sys_net.todo("sys_net_bnet_sysctl(0x%x, 0x%x, 0x%x, *0x%x, 0x%x, 0x%x)", arg1, arg2, arg3, arg4, arg5, arg6);
+
+	if (bool enomem = false; net_vsh_sysctl(arg1, arg2, arg3, arg4.addr(), enomem))
+	{
+		if (enomem)
+		{
+			return -SYS_NET_ENOMEM;
+		}
+
+		return CELL_OK;
+	}
+
 	return CELL_OK;
 }
 
