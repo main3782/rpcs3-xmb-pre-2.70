@@ -2069,7 +2069,7 @@ static std::vector<u8> net_vsh_build_iflist()
 static bool net_vsh_sysctl(u32 name_addr, u32 namelen, u32 oldp, u32 oldlenp_addr, bool& enomem)
 {
 	if (!Emu.IsVsh() || namelen < 5 || !name_addr || !oldlenp_addr ||
-		!vm::check_addr(name_addr, vm::page_readable, namelen * 4) || !vm::check_addr(oldlenp_addr, vm::page_readable | vm::page_writable, 4))
+		!vm::check_addr(name_addr, vm::page_readable, namelen * 4) || !vm::check_addr(oldlenp_addr, vm::page_readable | vm::page_writable, 8))
 	{
 		return false;
 	}
@@ -2092,7 +2092,8 @@ static bool net_vsh_sysctl(u32 name_addr, u32 namelen, u32 oldp, u32 oldlenp_add
 		return false;
 	}
 
-	const u32 avail = static_cast<u32>(vm::_ref<u32>(oldlenp_addr));
+	// oldlenp is a 64-bit size_t at the syscall level (the libnet wrapper widens the caller's u32 and stores the low word back)
+	const u32 avail = static_cast<u32>(std::min<u64>(vm::_ref<u64>(oldlenp_addr), 0xffffffffu));
 	const u32 len = static_cast<u32>(data.size());
 
 	if (oldp)
@@ -2117,9 +2118,8 @@ static bool net_vsh_sysctl(u32 name_addr, u32 namelen, u32 oldp, u32 oldlenp_add
 		sys_net.warning("VSH sysctl: mib[4]=%d oldp=0x%x oldlenp=*0x%x avail=0x%x len=0x%x", mib(4), oldp, oldlenp_addr, avail, len);
 	}
 
-	// Truncated reads are reported as the number of bytes actually copied (no ENOMEM) to keep the XMB going while this is investigated
-	vm::write32(oldlenp_addr, oldp ? std::min(avail, len) : len);
-	enomem = false;
+	vm::write64(oldlenp_addr, u64{oldp ? std::min(avail, len) : len});
+	enomem = oldp && avail < len;
 	return true;
 }
 
