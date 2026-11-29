@@ -2110,8 +2110,16 @@ static bool net_vsh_sysctl(u32 name_addr, u32 namelen, u32 oldp, u32 oldlenp_add
 		}
 	}
 
-	vm::write32(oldlenp_addr, len);
-	enomem = oldp && avail < len;
+	static std::atomic<u32> diag_count = 0;
+
+	if (diag_count++ < 12)
+	{
+		sys_net.warning("VSH sysctl: mib[4]=%d oldp=0x%x oldlenp=*0x%x avail=0x%x len=0x%x", mib(4), oldp, oldlenp_addr, avail, len);
+	}
+
+	// Truncated reads are reported as the number of bytes actually copied (no ENOMEM) to keep the XMB going while this is investigated
+	vm::write32(oldlenp_addr, oldp ? std::min(avail, len) : len);
+	enomem = false;
 	return true;
 }
 
