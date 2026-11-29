@@ -1,6 +1,7 @@
 #include "stdafx.h"
 
 #include "Emu/Cell/lv2/sys_net.h"
+#include "Emu/System.h"
 #include "Emu/NP/np_dnshook.h"
 #include "Emu/NP/np_handler.h"
 #include "lv2_socket_native.h"
@@ -13,6 +14,143 @@ constexpr int invalid_socket = -1;
 #endif
 
 LOG_CHANNEL(sys_net);
+
+
+// VSH: built-in DHCP server for the XMB's DHCP client. The client broadcasts DISCOVER/REQUEST from its UDP socket (bound to port 68)
+// to port 67 and waits for the reply on that same socket. Instead of relying on a real DHCP server being reachable, answer with the
+// host's own address and deliver the reply as a loopback datagram to port 68, so the normal select/recvfrom machinery picks it up.
+// Returns true if the packet was consumed (nothing is sent to the real network).
+static bool vsh_dhcp_respond(const std::vector<u8>& pkt)
+{
+	if (pkt.size() < 240 || pkt[0] != 1 || pkt[236] != 0x63 || pkt[237] != 0x82 || pkt[238] != 0x53 || pkt[239] != 0x63)
+	{
+		return false;
+	}
+
+	// Find the DHCP message type option (53)
+	u8 msg_type = 0;
+
+	for (usz i = 240; i + 1 < pkt.size() && pkt[i] != 255;)
+	{
+		if (pkt[i] == 0)
+		{
+			i++;
+			continue;
+		}
+
+		const u8 code = pkt[i];
+		const u8 len = pkt[i + 1];
+
+		if (i + 2 + len > pkt.size())
+		{
+			break;
+		}
+
+		if (code == 53 && len >= 1)
+		{
+			msg_type = pkt[i + 2];
+		}
+
+		i += 2 + len;
+	}
+
+	u8 reply_type = 0;
+
+	switch (msg_type)
+	{
+	case 1: reply_type = 2; break; // DISCOVER -> OFFER
+	case 3: reply_type = 5; break; // REQUEST -> ACK
+	default: break;
+	}
+
+	if (!reply_type)
+	{
+		// RELEASE, DECLINE, INFORM...: nothing to answer, but never put them on the real network either
+		return true;
+	}
+
+	auto& nph = g_fxo->get<named_thread<np::np_handler>>();
+
+	std::array<u8, 4> ip{192, 168, 1, 10};
+	std::array<u8, 4> dns{8, 8, 8, 8};
+
+	if (const u32 local_ip = nph.get_local_ip_addr())
+	{
+		std::memcpy(ip.data(), &local_ip, 4);
+	}
+
+	if (const u32 dns_ip = nph.get_dns_ip())
+	{
+		std::memcpy(dns.data(), &dns_ip, 4);
+	}
+
+	const std::array<u8, 4> mask{255, 255, 255, 0};
+	const std::array<u8, 4> gateway{ip[0], ip[1], ip[2], 1};
+	const std::array<u8, 4> bcast{ip[0], ip[1], ip[2], 255};
+
+	std::vector<u8> r(300, 0);
+	r[0] = 2; // BOOTREPLY
+	r[1] = pkt[1]; // htype
+	r[2] = pkt[2]; // hlen
+	std::memcpy(&r[4], &pkt[4], 4); // xid
+	std::memcpy(&r[10], &pkt[10], 2); // flags
+	std::memcpy(&r[16], ip.data(), 4); // yiaddr
+	std::memcpy(&r[20], gateway.data(), 4); // siaddr
+	std::memcpy(&r[28], &pkt[28], 16); // chaddr
+	r[236] = 0x63;
+	r[237] = 0x82;
+	r[238] = 0x53;
+	r[239] = 0x63;
+
+	usz o = 240;
+
+	const auto opt = [&](u8 code, const u8* data, u8 len)
+	{
+		r[o++] = code;
+		r[o++] = len;
+		std::memcpy(&r[o], data, len);
+		o += len;
+	};
+
+	const u8 lease[4] = {0x00, 0x01, 0x51, 0x80}; // 86400 s
+	const u8 t1[4] = {0x00, 0x00, 0xa8, 0xc0}; // 43200 s
+	const u8 t2[4] = {0x00, 0x01, 0x27, 0x50}; // 75600 s
+
+	opt(53, &reply_type, 1);
+	opt(54, gateway.data(), 4);
+	opt(51, lease, 4);
+	opt(58, t1, 4);
+	opt(59, t2, 4);
+	opt(1, mask.data(), 4);
+	opt(3, gateway.data(), 4);
+	opt(6, dns.data(), 4);
+	opt(28, bcast.data(), 4);
+	r[o++] = 255;
+
+	// Deliver to the client's own socket through loopback
+	auto s = ::socket(AF_INET, SOCK_DGRAM, 0);
+
+#ifdef _WIN32
+	if (s == INVALID_SOCKET)
+#else
+	if (s < 0)
+#endif
+	{
+		sys_net.error("VSH DHCP: failed to create the reply socket");
+		return true;
+	}
+
+	sockaddr_in dst{};
+	dst.sin_family = AF_INET;
+	dst.sin_port = std::bit_cast<u16, be_t<u16>>(68);
+	dst.sin_addr.s_addr = std::bit_cast<u32, be_t<u32>>(0x7f000001);
+
+	const int sent = ::sendto(s, reinterpret_cast<const char*>(r.data()), ::narrow<int>(o), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+	np::close_socket(s);
+
+	sys_net.warning("VSH DHCP: %s for %d.%d.%d.%d (router %d.%d.%d.%d, dns %d.%d.%d.%d), sent=%d", reply_type == 2 ? "OFFER" : "ACK", ip[0], ip[1], ip[2], ip[3], gateway[0], gateway[1], gateway[2], gateway[3], dns[0], dns[1], dns[2], dns[3], sent);
+	return true;
+}
 
 lv2_socket_native::lv2_socket_native(lv2_socket_family family, lv2_socket_type type, lv2_ip_protocol protocol)
 	: lv2_socket(family, type, protocol)
@@ -986,6 +1124,12 @@ std::optional<s32> lv2_socket_native::sendto(s32 flags, const std::vector<u8>& b
 	{
 		native_addr = sys_net_addr_to_native_addr(*opt_sn_addr);
 		sys_net.trace("[Native] Attempting to send to %s:%d", (*native_addr).sin_addr, std::bit_cast<be_t<u16>, u16>((*native_addr).sin_port));
+
+		// VSH: answer the XMB's DHCP client ourselves
+		if (Emu.IsVsh() && type == SYS_NET_SOCK_DGRAM && std::bit_cast<be_t<u16>, u16>((*native_addr).sin_port) == 67 && vsh_dhcp_respond(buf))
+		{
+			return {::narrow<s32>(buf.size())};
+		}
 
 		auto& nph = g_fxo->get<named_thread<np::np_handler>>();
 		if (!nph.get_net_status() && is_ip_public_address(*native_addr))
