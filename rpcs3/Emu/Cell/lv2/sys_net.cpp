@@ -2001,7 +2001,7 @@ static u16 net_vsh_get_if_flags(const std::string& name)
 	return flags;
 }
 
-// sysctl(CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0): one if_msghdr (type 0xf, version 3) + sockaddr_dl per interface.
+// sysctl(CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST (4), 0): one if_msghdr (type 0xf, version 3) + sockaddr_dl per interface.
 // Layout as parsed by the XMB's getifaddrs/if_nametoindex: header 0x98 bytes {u16 msglen, u8 version, u8 type, s32 addrs(RTA_IFP=0x10),
 // s32 flags, u16 index, if_data[0x88]}, followed by the sockaddr_dl {u8 len, u8 family(0x12), u16 index, u8 type, u8 nlen, u8 alen, u8 slen, name, lladdr}.
 static std::vector<u8> net_vsh_build_iflist()
@@ -2085,9 +2085,11 @@ static bool net_vsh_sysctl(u32 name_addr, u32 namelen, u32 oldp, u32 oldlenp_add
 
 	switch (mib(4))
 	{
-	case 3: data = net_vsh_build_iflist(); break; // NET_RT_IFLIST
+	case 4: data = net_vsh_build_iflist(); break; // NET_RT_IFLIST (value 4 in the lv2 BSD stack, as built by the XMB's getifaddrs)
 	case 1: break; // NET_RT_DUMP: empty routing table
-	default: return false;
+	default:
+		sys_net.warning("VSH sysctl: unhandled PF_ROUTE mib [%d, %d, %d, %d, %d]", mib(0), mib(1), mib(2), mib(3), mib(4));
+		return false;
 	}
 
 	const u32 avail = static_cast<u32>(vm::_ref<u32>(oldlenp_addr));
