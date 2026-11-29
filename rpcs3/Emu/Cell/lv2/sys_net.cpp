@@ -1164,6 +1164,13 @@ error_code sys_net_bnet_setsockopt(ppu_thread& ppu, s32 s, s32 level, s32 optnam
 		optval_copy.assign(vm::_ptr<u8>(optval.addr()), vm::_ptr<u8>(optval.addr() + optlen));
 	}
 
+	// VSH: the XMB's DHCP client passes the interface *index* (2 = eth0) to IP_MULTICAST_IF, but native sockets expect an interface address.
+	// Use INADDR_ANY (the host's default interface) instead.
+	if (Emu.IsVsh() && level == SYS_NET_IPPROTO_IP && optname == static_cast<s32>(SYS_NET_IP_MULTICAST_IF) && optval_copy.size() == 4)
+	{
+		optval_copy.assign(4, 0);
+	}
+
 	const auto sock = idm::check<lv2_socket>(s, [&, notify = lv2_obj::notify_all_t()](lv2_socket& sock) -> s32
 		{
 			return sock.setsockopt(level, optname, optval_copy);
