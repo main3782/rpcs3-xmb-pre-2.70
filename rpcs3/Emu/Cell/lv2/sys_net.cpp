@@ -352,6 +352,29 @@ void sys_net_dump_data(std::string_view desc, const u8* data, s32 len, const voi
 		sys_net_dump.trace("%s: %s", desc, fmt::buf_to_hexstring(data, len));
 }
 
+// VSH diag (diagnostic only): log socket I/O calls made by the XMB, at most 8 times per distinct call and 400 lines in total
+static void net_vsh_log_io(ppu_thread& ppu, const std::string& what)
+{
+	if (!Emu.IsVsh())
+	{
+		return;
+	}
+
+	static std::mutex io_mutex;
+	static std::map<std::string, u32> io_counts;
+	static u32 io_total = 0;
+
+	const std::string key = fmt::format("%s: %s", ppu.get_name(), what);
+
+	std::lock_guard lock(io_mutex);
+
+	if (io_total < 400 && io_counts[key]++ < 8)
+	{
+		io_total++;
+		sys_net.warning("VSH io: %s", key);
+	}
+}
+
 error_code sys_net_bnet_accept(ppu_thread& ppu, s32 s, vm::ptr<sys_net_sockaddr> addr, vm::ptr<u32> paddrlen)
 {
 	ppu.state += cpu_flag::wait;
@@ -786,6 +809,7 @@ error_code sys_net_bnet_recvfrom(ppu_thread& ppu, s32 s, vm::ptr<void> buf, u32 
 	ppu.state += cpu_flag::wait;
 
 	sys_net.trace("sys_net_bnet_recvfrom(s=%d, buf=*0x%x, len=%u, flags=0x%x, addr=*0x%x, paddrlen=*0x%x)", s, buf, len, flags, addr, paddrlen);
+	net_vsh_log_io(ppu, fmt::format("recvfrom s=%d len=%u flags=0x%x", s, len, flags));
 
 	// If addr is null, paddrlen must be null as well
 	if (!buf || !len || addr.operator bool() != paddrlen.operator bool())
@@ -1010,6 +1034,7 @@ error_code sys_net_bnet_sendto(ppu_thread& ppu, s32 s, vm::cptr<void> buf, u32 l
 	ppu.state += cpu_flag::wait;
 
 	sys_net.trace("sys_net_bnet_sendto(s=%d, buf=*0x%x, len=%u, flags=0x%x, addr=*0x%x, addrlen=%u)", s, buf, len, flags, addr, addrlen);
+	net_vsh_log_io(ppu, fmt::format("sendto s=%d len=%u flags=0x%x", s, len, flags));
 
 	if (flags & ~(SYS_NET_MSG_DONTWAIT | SYS_NET_MSG_WAITALL | SYS_NET_MSG_USECRYPTO | SYS_NET_MSG_USESIGNATURE))
 	{
@@ -1310,6 +1335,7 @@ error_code sys_net_bnet_poll(ppu_thread& ppu, vm::ptr<sys_net_pollfd> fds, s32 n
 	ppu.state += cpu_flag::wait;
 
 	sys_net.trace("sys_net_bnet_poll(fds=*0x%x, nfds=%d, ms=%d)", fds, nfds, ms);
+	net_vsh_log_io(ppu, fmt::format("poll nfds=%d ms=%d", nfds, ms));
 
 	if (nfds <= 0)
 	{
@@ -1489,6 +1515,21 @@ error_code sys_net_bnet_select(ppu_thread& ppu, s32 nfds, vm::ptr<sys_net_fd_set
 	ppu.state += cpu_flag::wait;
 
 	sys_net.trace("sys_net_bnet_select(nfds=%d, readfds=*0x%x, writefds=*0x%x, exceptfds=*0x%x, timeout=*0x%x(%d:%d))", nfds, readfds, writefds, exceptfds, _timeout, _timeout ? _timeout->tv_sec.value() : 0, _timeout ? _timeout->tv_usec.value() : 0);
+
+	if (Emu.IsVsh())
+	{
+		std::string rset;
+
+		for (s32 i = 0; readfds && i < std::min(nfds, 128) && i < 1024; i++)
+		{
+			if (readfds->bit(i))
+			{
+				fmt::append(rset, " %d", i);
+			}
+		}
+
+		net_vsh_log_io(ppu, fmt::format("select nfds=%d read={%s } timeout=%d.%06d", nfds, rset, _timeout ? static_cast<s32>(_timeout->tv_sec) : -1, _timeout ? static_cast<s32>(_timeout->tv_usec) : 0));
+	}
 
 	atomic_t<s32> signaled{0};
 
