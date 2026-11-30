@@ -2003,7 +2003,8 @@ static std::mutex g_vsh_netctl_mutex;
 static u32 g_vsh_netctl_queue = 0;
 static u64 g_vsh_netctl_data1 = 0;
 
-static void net_vsh_post_netctl_event(u64 data2, u64 data3, const char* what)
+// data1_override: when set, used instead of the value registered with infoctl 55 (0x20 = "kernel event"; other values are plain flag bits)
+static void net_vsh_post_netctl_event(u64 data2, u64 data3, const char* what, const u64* data1_override = nullptr)
 {
 	u32 queue_id = 0;
 	u64 data1 = 0;
@@ -2011,7 +2012,7 @@ static void net_vsh_post_netctl_event(u64 data2, u64 data3, const char* what)
 	{
 		std::lock_guard lock(g_vsh_netctl_mutex);
 		queue_id = g_vsh_netctl_queue;
-		data1 = g_vsh_netctl_data1;
+		data1 = data1_override ? *data1_override : g_vsh_netctl_data1;
 	}
 
 	if (!queue_id)
@@ -2252,10 +2253,12 @@ static bool net_vsh_ioctl(u32 cmd, u32 ifr_addr)
 				field[i] = vm::_ref<u8>(ifr_addr + 0x14 + i);
 			}
 
-			// The kernel announces the configured address to SceNetCtl once the netmask is set (the XMB waits for this after DHCP, firmware 3.x/4.x)
+			// Firmware 4.x: after configuring the address the DHCP client never signals completion to SceNetCtl, which waits for flag bit 0x10
+			// ("DHCP done", the same flag the 2.20 DHCP client posts itself) on its queue. Post it once the netmask is set.
 			if (cmd == 0x80206916 && !is_lo)
 			{
-				net_vsh_post_netctl_event(0x100, 0, "address-configured");
+				constexpr u64 dhcp_done = 0x10;
+				net_vsh_post_netctl_event(0, 0, "dhcp-done flag", &dhcp_done);
 			}
 		}
 		else
