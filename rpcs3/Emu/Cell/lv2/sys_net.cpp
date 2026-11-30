@@ -2003,7 +2003,7 @@ static std::mutex g_vsh_netctl_mutex;
 static u32 g_vsh_netctl_queue = 0;
 static u64 g_vsh_netctl_data1 = 0;
 
-static void net_vsh_post_link_event()
+static void net_vsh_post_netctl_event(u64 data2, u64 data3, const char* what)
 {
 	u32 queue_id = 0;
 	u64 data1 = 0;
@@ -2021,13 +2021,26 @@ static void net_vsh_post_link_event()
 
 	if (const auto queue = idm::get_unlocked<lv2_obj, lv2_event_queue>(queue_id))
 	{
-		queue->send(0, data1, 4, 0x20);
-		sys_net.warning("VSH network: posted link-up event to queue 0x%x (data1=0x%x)", queue_id, data1);
+		queue->send(0, data1, data2, data3);
+		sys_net.warning("VSH network: posted %s event to queue 0x%x (data1=0x%x, data2=0x%x, data3=0x%x)", what, queue_id, data1, data2, data3);
 	}
+}
+
+static void net_vsh_post_link_event()
+{
+	net_vsh_post_netctl_event(4, 0x20, "link-up");
 }
 
 static std::mutex g_vsh_if_mutex;
 static std::map<std::string, u16> g_vsh_if_flags;
+
+struct vsh_if_addr
+{
+	std::array<u8, 4> addr{};
+	std::array<u8, 4> mask{};
+};
+
+static std::map<std::string, vsh_if_addr> g_vsh_if_addrs;
 
 // Current flags of a VSH virtual interface (as SIOCGIFFLAGS reports them)
 static u16 net_vsh_get_if_flags(const std::string& name)
@@ -2221,6 +2234,64 @@ static bool net_vsh_ioctl(u32 cmd, u32 ifr_addr)
 			net_vsh_post_link_event();
 		}
 
+		return true;
+	}
+	case 0x8020690c: // SIOCSIFADDR
+	case 0x80206916: // SIOCSIFNETMASK
+	case 0xc0206921: // SIOCGIFADDR
+	case 0xc0206925: // SIOCGIFNETMASK
+	{
+		const bool is_mask = cmd == 0x80206916 || cmd == 0xc0206925;
+		auto& a = g_vsh_if_addrs[name];
+		auto& field = is_mask ? a.mask : a.addr;
+
+		if (cmd == 0x8020690c || cmd == 0x80206916)
+		{
+			for (u32 i = 0; i < 4; i++)
+			{
+				field[i] = vm::_ref<u8>(ifr_addr + 0x14 + i);
+			}
+
+			// The kernel announces the configured address to SceNetCtl once the netmask is set (the XMB waits for this after DHCP, firmware 3.x/4.x)
+			if (cmd == 0x80206916 && !is_lo)
+			{
+				net_vsh_post_netctl_event(0x100, 0, "address-configured");
+			}
+		}
+		else
+		{
+			vm::write8(ifr_addr + 0x10, 16); // sa_len
+			vm::write8(ifr_addr + 0x11, 2); // AF_INET
+			vm::write16(ifr_addr + 0x12, 0);
+
+			for (u32 i = 0; i < 4; i++)
+			{
+				vm::write8(ifr_addr + 0x14 + i, field[i]);
+			}
+		}
+
+		return true;
+	}
+	case 0x8040691a: // SIOCAIFADDR: struct ifaliasreq {name[16], addr, broadaddr, mask}
+	{
+		if (!vm::check_addr(ifr_addr, vm::page_readable, 0x40))
+		{
+			return false;
+		}
+
+		auto& a = g_vsh_if_addrs[name];
+
+		for (u32 i = 0; i < 4; i++)
+		{
+			a.addr[i] = vm::_ref<u8>(ifr_addr + 0x14 + i);
+			a.mask[i] = vm::_ref<u8>(ifr_addr + 0x34 + i);
+		}
+
+		return true;
+	}
+	case 0x80206919: // SIOCDIFADDR
+	{
+		g_vsh_if_addrs[name] = {};
 		return true;
 	}
 	case 0xc020698c: // get hardware address: sockaddr_dl-like, family AF_LINK(0x12) at +0x11, MAC at +0x12
