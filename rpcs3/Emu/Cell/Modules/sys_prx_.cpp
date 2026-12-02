@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "Emu/Cell/PPUModule.h"
+#include "Emu/System.h"
+#include "Emu/IdManager.h"
 
 #include "Emu/Cell/lv2/sys_lwmutex.h"
 #include "Emu/Cell/lv2/sys_prx.h"
@@ -97,6 +99,32 @@ error_code sys_prx_start_module(ppu_thread& ppu, u32 id, u32 args, vm::ptr<void>
 	}
 
 	sys_lwmutex_locker lock(ppu, g_ppu_prx_lwm);
+
+	// VSH diag (diagnostic only): what the module's start function is handed
+	if (Emu.IsVsh())
+	{
+		const auto hex_dump = [](u32 addr, u32 size)
+		{
+			std::string out;
+
+			if (!addr || !vm::check_addr(addr, vm::page_readable, size))
+			{
+				return std::string("<unreadable>");
+			}
+
+			for (u32 i = 0; i < size; i++)
+			{
+				fmt::append(out, "%s%02x", (i && i % 4 == 0) ? " " : "", vm::_ref<u8>(addr + i));
+			}
+
+			return out;
+		};
+
+		const auto prx = idm::get_unlocked<lv2_obj, lv2_prx>(id);
+		const u32 argp0 = args >= 4 && argp && vm::check_addr(argp.addr(), vm::page_readable, 4) ? static_cast<u32>(vm::_ref<u32>(argp.addr())) : 0;
+
+		sysPrxForUser.warning("VSH diag: start_module name='%s' args=%u argp=[%s] *argp=0x%x -> [%s]", prx ? prx->name : std::string("?"), args, hex_dump(argp.addr(), std::min<u32>(args, 0x40)), argp0, hex_dump(argp0, 0x40));
+	}
 
 	vm::var<sys_prx_start_stop_module_option_t> opt;
 	opt->size = opt.size();
