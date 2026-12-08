@@ -4,6 +4,8 @@ RPCS3 - XMB mods to get pre-2.70 to work
   <img src="screenshots/0.83.png" width="600" height="400" />
 </p>
 
+**UPDATE: To be honest, I feel awful vibecoding this, especially because I do not support people doing it either. It's not fun at all, just go every 5 hours and say "Continue" or "here is the next logs jackass continue...". I'll be stopping development for now. You can run the XMB's if you want, but don't expect more features.**
+
 These are a handful of patches that get XMB to work before version 2.70 on RPCS3. So far, versions 0.83!!! and above work.
 
 As if you can imagine, yes this is vibecoded, with Claude Sonnet 5/5.5, Free tier. I am not a programmer, so I have no idea how this thing really works - I merely just wanted a way to run these XMB versions without having to have unreliable PS3 hardware (you need a 90nm RSX for these old firmwares), so that I would be able document it and all the changes inbetween XMB versions!
